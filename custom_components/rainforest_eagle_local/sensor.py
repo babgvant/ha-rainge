@@ -140,6 +140,7 @@ class EagleReadingSensor(EagleBaseSensor):
         return (
             super().available
             and self._description.key in self.coordinator.data.readings
+            and self.native_value is not None
         )
 
     @property
@@ -148,9 +149,19 @@ class EagleReadingSensor(EagleBaseSensor):
         if reading is None:
             return None
         value = reading.value
-        if not isinstance(value, Decimal):
-            return value
         target = self._description.native_unit_of_measurement
+        if target is not None:
+            if not isinstance(value, Decimal) or not value.is_finite():
+                return None
+            allowed_units = {target, None, ""}
+            if target == UnitOfPower.KILO_WATT:
+                allowed_units.add("W")
+            if target == UnitOfEnergy.KILO_WATT_HOUR:
+                allowed_units.add("Wh")
+                if value < 0:
+                    return None
+            if reading.unit not in allowed_units:
+                return None
         if reading.unit == "W" and target == UnitOfPower.KILO_WATT:
             return value / 1000
         if reading.unit == "Wh" and target == UnitOfEnergy.KILO_WATT_HOUR:

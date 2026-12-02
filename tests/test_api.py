@@ -38,12 +38,18 @@ class FakeResponse:
     def __init__(self, payload: bytes, status: int = 200) -> None:
         self.payload = payload
         self.status = status
+        self.content = self
+        self.released = False
 
     async def __aenter__(self) -> FakeResponse:
         return self
 
     async def __aexit__(self, *args: Any) -> None:
-        return None
+        self.released = True
+
+    async def iter_chunked(self, size: int):
+        for offset in range(0, len(self.payload), size):
+            yield self.payload[offset : offset + size]
 
     async def read(self) -> bytes:
         return self.payload
@@ -132,4 +138,4 @@ def test_split_grid_power(
 
 def test_split_grid_power_rejects_unknown_unit() -> None:
     assert split_grid_power(Decimal(1), "V") is None
-    assert split_grid_power(Decimal(1), None) is None
+    assert split_grid_power(Decimal(1), "VA") is None

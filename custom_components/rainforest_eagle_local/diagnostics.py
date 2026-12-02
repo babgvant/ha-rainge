@@ -27,7 +27,7 @@ async def async_get_config_entry_diagnostics(
 ) -> dict[str, Any]:
     coordinator = entry.runtime_data
     cloud_id = entry.data.get(CONF_CLOUD_ID, "")
-    masked_cloud_id = f"***{cloud_id[-4:]}" if cloud_id else ""
+    masked_cloud_id = "***" if cloud_id else ""
     return {
         "integration_version": INTEGRATION_VERSION,
         "configuration": async_redact_data(
@@ -54,6 +54,13 @@ async def async_get_config_entry_diagnostics(
         "latest_response": {
             "root": coordinator.api.last_response_root,
             "bytes": coordinator.api.last_response_bytes,
+        },
+        "communication": {
+            **coordinator.communication_diagnostics(),
+            "last_request_seconds": coordinator.api.last_request_duration,
+            "last_transport_error_category": coordinator.api.last_error_category,
+            "last_update_error_category": coordinator.last_update_error_category,
+            "last_update_success": coordinator.last_update_success,
         },
         "available_variables": sorted(coordinator.data.readings),
     }

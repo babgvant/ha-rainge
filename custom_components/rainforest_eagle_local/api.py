@@ -3,16 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import socket
+import time
 import xml.etree.ElementTree as ET
 from base64 import b64encode
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from weakref import WeakValueDictionary
 
-from aiohttp import ClientConnectionError, ClientResponseError, ClientSession
+from aiohttp import (
+    ClientConnectorDNSError,
+    ClientConnectorError,
+    ClientError,
+    ClientPayloadError,
+    ClientSession,
+    ClientSSLError,
+    ClientTimeout,
+    ConnectionTimeoutError,
+    SocketTimeoutError,
+)
 
+_LOGGER = logging.getLogger(__name__)
+# Weak values keep configuration probes and unloaded entries out of this registry.
+_GATEWAY_LOCKS: WeakValueDictionary[
+    tuple[asyncio.AbstractEventLoop, str], asyncio.Lock
+] = WeakValueDictionary()
 _MAX_RESPONSE_SIZE = 1024 * 1024
 _UNSAFE_XML = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 _QUANTITY = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([^\s]+)?\s*$")
@@ -20,6 +39,10 @@ _QUANTITY = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([^\s]+)?\s*$")
 
 class EagleError(Exception):
     """Base EAGLE API error."""
+
+    def __init__(self, message: str, *, category: str = "response") -> None:
+        super().__init__(message)
+        self.category = category
 
 
 class EagleAuthenticationError(EagleError):
@@ -32,6 +55,10 @@ class EagleConnectionError(EagleError):
 
 class EagleTimeoutError(EagleConnectionError):
     """The gateway did not answer in time."""
+
+
+class EagleBusyError(EagleConnectionError):
+    """Another caller is already talking to this gateway; do not queue work."""
 
 
 class EagleResponseError(EagleError):
@@ -112,6 +139,12 @@ class EagleLocalApi:
         self._protocol = protocol
         self._verify_ssl = verify_ssl
         self._timeout = timeout
+        key = (asyncio.get_running_loop(), self._host.lower())
+        self._request_lock = _GATEWAY_LOCKS.setdefault(key, asyncio.Lock())
+        self._request_task: asyncio.Task[Any] | None = None
+        self._closed = False
+        self.last_request_duration: float | None = None
+        self.last_error_category: str | None = None
         self.last_response_root: str | None = None
         self.last_response_bytes: int | None = None
 
@@ -122,6 +155,40 @@ class EagleLocalApi:
 
     async def async_command(self, command_name: str, **params: Any) -> ET.Element:
         """Execute a generic XML command."""
+        if self._closed:
+            raise EagleConnectionError("Gateway client unloaded", category="unloaded")
+        if self._request_lock.locked():
+            raise EagleBusyError("Gateway request already in progress", category="busy")
+        async with self._request_lock:
+            self._request_task = asyncio.current_task()
+            started = time.monotonic()
+            try:
+                root = await self._async_command(command_name, **params)
+            except EagleError as err:
+                self.last_error_category = err.category
+                raise
+            else:
+                self.last_error_category = None
+                return root
+            finally:
+                self._request_task = None
+                self.last_request_duration = time.monotonic() - started
+                _LOGGER.debug(
+                    "EAGLE %s completed in %.3fs (error category: %s)",
+                    command_name,
+                    self.last_request_duration,
+                    self.last_error_category,
+                )
+
+    async def async_shutdown(self) -> None:
+        """Cancel this client's in-flight request without closing HA's session."""
+        self._closed = True
+        task = self._request_task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _async_command(self, command_name: str, **params: Any) -> ET.Element:
         command = ET.Element("Command")
         ET.SubElement(command, "Name").text = command_name
         self._append_params(command, params)
@@ -136,21 +203,68 @@ class EagleLocalApi:
                         "Content-Type": "text/xml",
                     },
                     ssl=self._verify_ssl,
+                    allow_redirects=False,
+                    timeout=ClientTimeout(
+                        total=self._timeout,
+                        connect=min(10, self._timeout),
+                        sock_connect=min(10, self._timeout),
+                        sock_read=self._timeout,
+                    ),
                 ) as response:
-                    if response.status == 401:
-                        raise EagleAuthenticationError("Authentication failed")
+                    if response.status in (401, 403):
+                        raise EagleAuthenticationError(
+                            "Authentication failed", category="authentication"
+                        )
                     if response.status < 200 or response.status >= 300:
                         raise EagleConnectionError(
-                            f"Gateway returned HTTP {response.status}"
+                            f"Gateway returned HTTP {response.status}",
+                            category="http_status",
                         )
-                    payload = await response.read()
+                    payload = bytearray()
+                    async for chunk in response.content.iter_chunked(16384):
+                        payload.extend(chunk)
+                        if len(payload) > _MAX_RESPONSE_SIZE:
+                            raise EagleResponseError("Response is too large")
+        except ConnectionTimeoutError as err:
+            raise EagleTimeoutError(
+                "Gateway connection timed out (TCP connection or TLS handshake)",
+                category="connection_timeout",
+            ) from err
+        except SocketTimeoutError as err:
+            raise EagleTimeoutError(
+                "Gateway HTTP response timed out", category="response_timeout"
+            ) from err
         except TimeoutError as err:
-            raise EagleTimeoutError("Gateway request timed out") from err
-        except (ClientConnectionError, ClientResponseError, OSError) as err:
-            raise EagleConnectionError("Unable to connect to gateway") from err
+            raise EagleTimeoutError(
+                "Gateway overall request timed out", category="request_timeout"
+            ) from err
+        except ClientSSLError as err:
+            raise EagleConnectionError(
+                "Gateway TLS negotiation or certificate failure", category="tls"
+            ) from err
+        except ClientConnectorError as err:
+            dns = isinstance(err, ClientConnectorDNSError) or isinstance(
+                err.os_error, socket.gaierror
+            )
+            raise EagleConnectionError(
+                "Gateway address resolution failed"
+                if dns
+                else "Gateway TCP connection failed",
+                category="dns" if dns else "tcp",
+            ) from err
+        except ClientPayloadError as err:
+            raise EagleResponseError(
+                "Incomplete HTTP response", category="payload"
+            ) from err
+        except (ClientError, OSError) as err:
+            raise EagleConnectionError(
+                "Gateway connection failed", category="connection"
+            ) from err
 
-        root = _parse_xml(payload)
-        self.last_response_root = root.tag
+        root = _parse_xml(bytes(payload))
+        self.last_response_root = (
+            root.tag if root.tag in {"DeviceList", "Device"} else "unexpected"
+        )
         self.last_response_bytes = len(payload)
         return root
 
@@ -174,7 +288,7 @@ class EagleLocalApi:
         """Return attached electric meters."""
         root = await self.async_command("device_list")
         if root.tag != "DeviceList":
-            raise EagleResponseError(f"Expected DeviceList, got {root.tag}")
+            raise EagleResponseError("Expected DeviceList response")
         meters: list[Meter] = []
         for device in root.findall("Device"):
             if _child_text(device, "ModelId") != "electric_meter":
@@ -208,7 +322,7 @@ class EagleLocalApi:
             Components={"All": "Y"},
         )
         if root.tag != "Device":
-            raise EagleResponseError(f"Expected Device, got {root.tag}")
+            raise EagleResponseError("Expected Device response")
         details = root.find("DeviceDetails")
         if details is None:
             raise EagleResponseError("Device response has no metadata")
@@ -234,4 +348,8 @@ class EagleLocalApi:
             value = _child_text(variable, "Value")
             if name and value:
                 readings[name] = _parse_reading(value)
+        if not readings or updated.connection_status.lower() == "disconnected":
+            raise EagleResponseError(
+                "Meter is disconnected or has no readings", category="meter_data"
+            )
         return updated, readings

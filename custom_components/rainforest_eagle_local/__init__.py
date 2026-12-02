@@ -44,6 +44,7 @@ def _api(hass: HomeAssistant, entry: ConfigEntry) -> EagleLocalApi:
 async def async_setup_entry(hass: HomeAssistant, entry: EagleConfigEntry) -> bool:
     """Set up an EAGLE entry."""
     api = _api(hass, entry)
+    entry.async_on_unload(api.async_shutdown)
     try:
         meters = await api.async_get_devices()
     except EagleAuthenticationError as err:
