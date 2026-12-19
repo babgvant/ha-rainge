@@ -3,7 +3,7 @@
   "name": "Rainforest EAGLE Local",
   "codeowners": [],
   "config_flow": true,
-  "documentation": "https://github.com/ag-va/ha-rainge",
+  "documentation": "https://github.com/babgvant/ha-rainge/blob/master/README.md",
   "integration_type": "hub",
   "iot_class": "local_polling",
   "requirements": [],
